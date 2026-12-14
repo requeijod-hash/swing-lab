@@ -1,0 +1,372 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Swing Lab</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;font:15px/1.5 system-ui,sans-serif;background:#0f1713;color:#e8efe9}
+main{max-width:1100px;margin:auto;padding:16px}
+h1{margin:8px 0}
+.row{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin:10px 0}
+#score:not(:empty){background:#18231d;border-radius:12px;padding:16px;margin:10px 0}
+#score strong{font-size:44px;color:#3ea66b}
+#phases{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:8px;margin:10px 0}
+#phases button{padding:4px}#phases img{width:100%;border-radius:6px;display:block}
+.panel{position:relative;background:#18231d;border-radius:12px;height:min(70vh,520px);overflow:hidden}
+video,#overlay{position:absolute;inset:0;width:100%;height:100%;object-fit:contain}
+#overlay{pointer-events:none}
+#three canvas{display:block;touch-action:none}
+button,select,input[type=file]{font:inherit;color:inherit;background:#223329;border:1px solid #3b5546;border-radius:8px;padding:7px 12px}
+button{cursor:pointer}
+button.go{background:#3ea66b;color:#06130b;font-weight:700}
+button:disabled{opacity:.4;cursor:default}
+input[type=range]{width:100%}
+#cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:10px}
+.card{background:#18231d;border-radius:12px;padding:12px;border-left:5px solid #777}
+.card.ok{border-color:#3ea66b}.card.warn{border-color:#e0a53b}
+.card b{display:block;font-size:26px}
+small{color:#9db0a3}
+</style>
+</head>
+<body>
+<main>
+<h1>⛳ Swing Lab</h1>
+<small>Your video stays on your device. Film one swing, whole body in frame, camera still, level and about hip height. 60 fps or slow motion is best. Trim to just the swing.</small>
+<div class="row">
+  <input type="file" id="file" accept="video/*">
+  <select id="view"><option value="face">Face-on (camera facing your chest)</option><option value="dtl">Down-the-line (camera behind hands)</option></select>
+  <select id="hand"><option value="R">Right-handed</option><option value="L">Left-handed</option></select>
+  <button class="go" id="run" disabled>Analyze swing</button>
+  <button id="live">Start Live Camera</button>
+  <span id="status"></span>
+</div>
+<div class="views">
+  <div class="panel"><video id="video" playsinline muted preload="auto"></video><canvas id="overlay"></canvas></div>
+</div>
+<input type="range" id="scrub" min="0" max="1000" value="0" aria-label="Scrub video">
+<div class="row">
+  <button id="play">Play / Pause</button>
+  <select id="speed" aria-label="Speed"><option value="1">1x</option><option value="0.5" selected>0.5x</option><option value="0.25">0.25x</option></select>
+</div>
+<div class="row" id="events" hidden>
+  <span>Jump to:</span><button data-go="start">Takeaway</button><button data-go="top">Top</button><button data-go="impact">Impact</button>
+  <span>Wrong? Scrub to the right frame, then set:</span><button data-set="start">Takeaway</button><button data-set="top">Top</button><button data-set="impact">Impact</button>
+</div>
+<div id="liveinfo" class="card" hidden></div>
+<div id="score"></div>
+<div id="phases"></div>
+<div id="cards"></div>
+<h3>Progress</h3>
+<div id="history"></div>
+<button id="clear">Clear history</button>
+<p><small>These are estimates from one camera, not a launch monitor. The club and ball are not tracked. Turn angles depend on estimated depth and can be off by 15° or more. Target ranges are general coaching rules of thumb, and good golfers vary.</small></p>
+</main>
+<script type="module">
+
+/*LOGIC*/
+const avg=(a,b)=>({x:(a.x+b.x)/2,y:(a.y+b.y)/2,z:((a.z||0)+(b.z||0))/2});
+const sub=(a,b)=>({x:a.x-b.x,y:a.y-b.y,z:(a.z||0)-(b.z||0)});
+const len=v=>Math.hypot(v.x,v.y,v.z);
+const jointAngle=(a,b,c)=>{const u=sub(a,b),v=sub(c,b);return Math.acos(Math.max(-1,Math.min(1,(u.x*v.x+u.y*v.y+u.z*v.z)/(len(u)*len(v)||1))))*180/Math.PI};
+
+function smooth(frames,key,r=2){
+  return frames.map((f,i)=>{
+    const win=frames.slice(Math.max(0,i-r),i+r+1);
+    return f[key].map((p,j)=>{
+      const o={visibility:p.visibility};
+      for(const k of ['x','y','z']){
+        const v=win.map(w=>w[key][j][k]).sort((a,b)=>a-b);
+        const t=v.length>3?v.slice(1,-1):v; // drop outliers
+        o[k]=t.reduce((s,x)=>s+x,0)/t.length;
+      }
+      return o;
+    });
+  });
+}
+
+// hands: pixel positions per frame; torso: torso length in pixels
+function findEvents(hands,torso){
+  const n=hands.length;
+  const vy=hands.map((h,i)=>hands[Math.min(n-1,i+1)].y-hands[Math.max(0,i-1)].y);
+  const sp=hands.map((h,i)=>{const a=hands[Math.max(0,i-1)],b=hands[Math.min(n-1,i+1)];return Math.hypot(b.x-a.x,b.y-a.y)});
+  // downswing = fastest downward hand movement that starts from a high position
+  let peak=-1,best=0;
+  for(let i=1;i<n-1;i++){
+    const before=Math.min(...hands.slice(Math.max(0,i-45),i+1).map(h=>h.y));
+    const restY=hands[0].y;
+    if(before<restY-0.5*torso && vy[i]>best){best=vy[i];peak=i}
+  }
+  if(peak<0)return null;
+  let top=peak;
+  for(let i=peak;i>=0;i--){
+    if(hands[i].y<hands[top].y)top=i;
+    else if(hands[i].y>hands[top].y+0.15*torso)break;
+  }
+  let impact=peak;
+  for(let i=peak;i<n;i++){
+    if(hands[i].y>hands[impact].y)impact=i;
+    else if(hands[i].y<hands[impact].y-0.15*torso)break;
+  }
+  const maxBack=Math.max(...sp.slice(0,top+1));
+  let start=0;
+  for(let i=top;i>=2;i--){
+    if(hands[i].y>hands[top].y+0.6*torso && [i,i-1,i-2].every(k=>sp[k]<0.08*maxBack)){start=i;break}
+  }
+  return (start<top&&top<impact)?{start,top,impact}:null;
+}
+/*END*/
+
+const $=id=>document.getElementById(id);
+const video=$('video'),overlay=$('overlay'),status=$('status');
+const BONES=[[11,12],[11,13],[13,15],[12,14],[14,16],[11,23],[12,24],[23,24],[23,25],[25,27],[24,26],[26,28],[27,31],[28,32]];
+let data=null,ev=null,landmarker=null,stamp=0,busy=false;
+
+function drawOverlay(i){
+  const c=overlay.getContext('2d');
+  overlay.width=video.clientWidth;overlay.height=video.clientHeight;
+  const s=Math.min(overlay.width/video.videoWidth,overlay.height/video.videoHeight);
+  const ox=(overlay.width-video.videoWidth*s)/2,oy=(overlay.height-video.videoHeight*s)/2;
+  const p=data.img[i];
+  c.strokeStyle='#4fc3f7';c.lineWidth=3;
+  for(const [a,b] of BONES){c.beginPath();c.moveTo(ox+p[a].x*s,oy+p[a].y*s);c.lineTo(ox+p[b].x*s,oy+p[b].y*s);c.stroke()}
+}
+
+const frameAt=t=>{let lo=0,hi=data.t.length-1;while(lo<hi){const m=(lo+hi+1)>>1;data.t[m]<=t?lo=m:hi=m-1}return lo};
+let shown=-1;
+(function loop(){
+  requestAnimationFrame(loop);
+  if(data&&!busy){const i=frameAt(video.currentTime);if(i!==shown){shown=i;drawOverlay(i)}}
+  if(!busy&&video.duration&&!video.paused)$('scrub').value=video.currentTime/video.duration*1000;
+})();
+
+// ---- analysis ----
+async function loadModel(){
+  if(landmarker)return;
+  status.textContent='Loading pose model (about 30 MB the first time)…';
+  const V='https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14';
+  const {FilesetResolver,PoseLandmarker}=await import(V+'/vision_bundle.mjs');
+  const files=await FilesetResolver.forVisionTasks(V+'/wasm');
+  const make=delegate=>PoseLandmarker.createFromOptions(files,{baseOptions:{modelAssetPath:'https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_heavy/float16/latest/pose_landmarker_heavy.task',delegate},runningMode:'VIDEO',numPoses:1});
+  try{landmarker=await make('GPU')}catch{landmarker=await make('CPU')}
+}
+const seek=t=>new Promise(res=>{const done=()=>{clearTimeout(to);video.removeEventListener('seeked',done);res()};const to=setTimeout(done,1500);video.addEventListener('seeked',done);video.currentTime=t});
+
+async function analyze(){
+  if(!(video.duration>0))throw Error('This video could not be read. Try an MP4 (H.264).');
+  if(video.duration>30)throw Error('Please trim the video to under 30 seconds.');
+  await loadModel();
+  video.pause();
+  const fps=video.duration<=10?60:30,n=Math.floor(video.duration*fps),frames=[];
+  for(let i=0;i<n;i++){
+    const t=(i+.5)/fps;await seek(t);
+    stamp+=33;
+    const r=landmarker.detectForVideo(video,stamp);
+    if(r.landmarks[0])frames.push({t,img:r.landmarks[0].map(p=>({x:p.x*video.videoWidth,y:p.y*video.videoHeight,z:p.z*video.videoWidth,visibility:p.visibility})),world:r.worldLandmarks[0]});
+    if(i%10===0)status.textContent=`Analyzing ${Math.round(i/n*100)}%`;
+  }
+  if(frames.length<n*.7||frames.length<20)throw Error('Could not see your whole body in enough of the video. Film farther back in good light.');
+  data={t:frames.map(f=>f.t),img:smooth(frames,'img'),world:smooth(frames,'world')};
+  const a=data.img[0],w=data.world[0];
+  const torsoPx=Math.hypot(...['x','y'].map(k=>avg(a[11],a[12])[k]-avg(a[23],a[24])[k]));
+  data.torso=torsoPx;
+  data.scale=len(sub(avg(w[11],w[12]),avg(w[23],w[24])))/torsoPx;
+  ev=findEvents(data.img.map(p=>avg(p[15],p[16])),torsoPx);
+  const guessed=!ev;
+  if(guessed){const m=data.t.length-1;ev={start:0,top:m>>1,impact:Math.round(m*.7)}}
+  status.textContent=guessed?'Could not find the swing phases. Set all three by hand below.':'Done. Check the Takeaway, Top and Impact frames.';
+  $('events').hidden=false;
+  entry=Date.now();report();await stills();
+}
+
+function report(){
+  const {start,top,impact}=ev,cards=$('cards');cards.innerHTML='';$('score').innerHTML='';
+  const results=[];
+  if(!(start<top&&top<impact)){cards.textContent='Takeaway must come before Top, and Top before Impact.';return}
+  const R=$('hand').value==='R',face=$('view').value==='face';
+  const [s,e,w,h,k,an]=R?[11,13,15,23,25,27]:[12,14,16,24,26,28];
+  const I=data.img,W=data.world;
+  const add=(name,value,good,target,tip,ids,i)=>{
+    const unsure=ids&&ids.some(j=>I[i][j].visibility<.5);
+    if(!unsure)results.push({name,good,tip});
+    cards.insertAdjacentHTML('beforeend',`<div class="card ${unsure?'':good?'ok':'warn'}">${name}<b>${value}</b><small>Target: ${target}<br>${unsure?'Body part hidden from camera, so treat as unreliable.':good?'Looks good.':tip}</small></div>`);
+  };
+  const tempo=(data.t[top]-data.t[start])/(data.t[impact]-data.t[top]);
+  add('Tempo (back : down)',tempo.toFixed(1)+' : 1',tempo>=2.5&&tempo<=3.5,'about 3 : 1',tempo<2.5?'Backswing is quick compared with the downswing. Try counting "one-two-three" back, "one" down.':'Backswing is long or slow compared with the downswing.');
+  const arm=jointAngle(W[top][s],W[top][e],W[top][w]);
+  add('Lead arm at top',Math.round(arm)+'°',arm>=155,'155–180° (near straight)','Lead elbow is bending. Try a shorter backswing with a wider arc.',[s,e,w],top);
+  const turn=(i,a,b)=>{const yaw=f=>Math.atan2(W[f][b].z-W[f][a].z,W[f][b].x-W[f][a].x)*180/Math.PI;const d=Math.abs(yaw(i)-yaw(start));return Math.round(d>180?360-d:d)};
+  const st=turn(top,11,12),ht=turn(top,23,24);
+  add('Shoulder turn (estimate)',st+'°',st>=75&&st<=115,'75–115° at top',st<75?'Turn your back more toward the target.':'Very big turn. Check that you stay balanced.',[11,12],top);
+  add('Hip turn (estimate)',ht+'°',ht>=30&&ht<=60,'30–60° at top',ht<30?'Let your hips turn a bit more.':'Hips are turning a lot. Keep the trail knee flexed.',[23,24],top);
+  if(face){
+    const nose=I[start][0].x;let mv=0;
+    for(let i=start;i<=impact;i++)mv=Math.max(mv,Math.abs(I[i][0].x-nose));
+    const pct=Math.round(mv/data.torso*100);
+    add('Head side movement',pct+'%',pct<=25,'under 25% of torso length','Your head is swaying. Turn around your spine instead of sliding.',[0],impact);
+  }else{
+    const bend=i=>{const a=avg(I[i][11],I[i][12]),b=avg(I[i][23],I[i][24]);return Math.atan2(Math.abs(a.x-b.x),b.y-a.y)*180/Math.PI};
+    const b0=bend(start),ch=Math.round(bend(impact)-b0);
+    add('Spine bend at address',Math.round(b0)+'°',b0>=25&&b0<=45,'25–45° from vertical',b0<25?'Bend more from the hips.':'You are bent over a lot. Stand a little taller.',[11,23],start);
+    add('Posture change at impact',(ch>0?'+':'')+ch+'°',Math.abs(ch)<=10,'within 10° of address',ch<0?'You are standing up through impact. Keep your chest over the ball.':'You are dipping toward the ball.',[11,23],impact);
+    const flex=Math.round(180-jointAngle(W[start][h],W[start][k],W[start][an]));
+    add('Knee bend at address',flex+'°',flex>=12&&flex<=32,'12–32°',flex<12?'Soften your knees.':'You are squatting. Stand a bit taller.',[h,k,an],start);
+  }
+  summarize(results);
+}
+
+const DRILLS={
+ 'Tempo (back : down)':'Make 10 slow swings counting "one, two, three" going back and "four" at impact.',
+ 'Lead arm at top':'Hit half shots keeping a towel stretched between your hands and lead shoulder feeling wide. 10 reps.',
+ 'Shoulder turn (estimate)':'Cross a club over your chest and turn until it points behind the ball. 10 reps.',
+ 'Hip turn (estimate)':'Hands on hips, rehearse the backswing turn in a mirror with knees flexed. 10 reps.',
+ 'Head side movement':'Set up with your shadow or a mirror line at your head and swing without leaving it. 10 reps.',
+ 'Spine bend at address':'Hold a club along your spine and hinge from the hips until you reach your setup. 10 reps.',
+ 'Posture change at impact':'Set your backside against a chair or wall and keep it touching through slow swings. 10 reps.',
+ 'Knee bend at address':'Stand tall, hinge from the hips, then soften the knees. Repeat your setup 10 times.'
+};
+let entry=null;
+const load=()=>{try{return JSON.parse(localStorage.swings)||[]}catch{return []}};
+const save=h=>{try{localStorage.swings=JSON.stringify(h.slice(-20))}catch{}};
+function history_(){
+  const h=load();
+  $('history').innerHTML=h.length?h.slice().reverse().map(x=>`<div>${x.date} · ${x.view} · <b>${x.score}/10</b></div>`).join(''):'<small>Your scores will appear here (saved in this browser).</small>';
+}
+function summarize(r){
+  if(!r.length){$('score').textContent='Not enough of your body was visible to score this swing.';return}
+  const score=(10*r.filter(x=>x.good).length/r.length).toFixed(1),fix=r.find(x=>!x.good);
+  $('score').innerHTML=`<strong>${score}</strong> / 10 swing score<br>`+(fix?`<b>Fix first: ${fix.name}</b><br>${fix.tip}<br><small>Drill: ${DRILLS[fix.name]}</small>`:'Every visible checkpoint is in range. Nice swing.');
+  const h=load().filter(x=>x.id!==entry);
+  h.push({id:entry,date:new Date(entry).toLocaleDateString(),view:$('view').value==='face'?'Face-on':'Down-the-line',score});
+  save(h);history_();
+}
+async function stills(){
+  const {start,top,impact}=ev,last=data.t.length-1;
+  const list=[['Address',start],['Mid-backswing',(start+top)>>1],['Top',top],['Mid-downswing',(top+impact)>>1],['Impact',impact],['Finish',Math.min(last,impact+(top-start))]];
+  const box=$('phases');box.innerHTML='';busy=true;
+  const c=document.createElement('canvas'),g=c.getContext('2d'),k=320/video.videoWidth;
+  c.width=320;c.height=video.videoHeight*k;
+  for(const [name,i] of list){
+    await seek(data.t[i]);
+    g.drawImage(video,0,0,c.width,c.height);
+    g.strokeStyle='#4fc3f7';g.lineWidth=2;
+    for(const [a,b] of BONES){const p=data.img[i];g.beginPath();g.moveTo(p[a].x*k,p[a].y*k);g.lineTo(p[b].x*k,p[b].y*k);g.stroke()}
+    const el=document.createElement('button');
+    el.innerHTML=`<img alt="${name}" src="${c.toDataURL('image/jpeg',.8)}">${name}`;
+    el.onclick=()=>{video.pause();video.currentTime=data.t[i]+.001};
+    box.appendChild(el);
+  }
+  await seek(data.t[start]);busy=false;shown=-1;
+}
+$('clear').onclick=()=>{save([]);history_()};
+history_();
+
+let source=null,converted=false,ffmpeg=null;
+function setVideo(blob){URL.revokeObjectURL(video.src);video.src=URL.createObjectURL(blob);video.load()}
+$('file').onchange=e=>{
+  const f=e.target.files[0];if(!f)return;
+  stopLive();
+  source=f;converted=false;
+  data=ev=null;$('score').innerHTML=$('phases').innerHTML='';$('cards').innerHTML='';$('events').hidden=true;$('run').disabled=true;status.textContent='Opening video…';
+  overlay.getContext('2d').clearRect(0,0,overlay.width,overlay.height);
+  setVideo(f);
+};
+video.onloadedmetadata=()=>{
+  if(stream)return;
+  if(!video.videoWidth)return convert(); // sound loads but picture cannot be decoded
+  $('run').disabled=false;status.textContent='Ready. Press Analyze swing.';
+};
+video.onerror=()=>convert();
+
+// Converts iPhone HEVC and other unsupported videos to H.264, on the device
+async function convert(){
+  if(!source||busy)return;
+  if(converted){status.textContent='The converted video still would not play. Try a different browser.';return}
+  converted=true;busy=true;$('run').disabled=$('file').disabled=true;
+  const msg='Converting your video. This can take a few minutes, so keep this tab open';
+  status.textContent=msg+'…';
+  try{
+    if(!window.FFmpeg)await new Promise((ok,no)=>{const t=document.createElement('script');t.src='https://unpkg.com/@ffmpeg/ffmpeg@0.11.6/dist/ffmpeg.min.js';t.onload=ok;t.onerror=()=>{t.remove();no(Error('converter did not download'))};document.head.appendChild(t)});
+    if(!ffmpeg){
+      const f=FFmpeg.createFFmpeg({mainName:'main',corePath:'https://unpkg.com/@ffmpeg/core-st@0.11.1/dist/ffmpeg-core.js'});
+      await f.load();ffmpeg=f;
+    }
+    ffmpeg.setProgress(({ratio})=>{if(ratio>0&&ratio<=1)status.textContent=msg+': '+Math.round(ratio*100)+'%'});
+    ffmpeg.FS('writeFile','in',new Uint8Array(await source.arrayBuffer()));
+    await ffmpeg.run('-i','in','-t','30','-an','-vf',"scale='if(gt(iw,ih),-2,720)':'if(gt(iw,ih),720,-2)'",'-r','60','-c:v','libx264','-preset','ultrafast','-crf','23','-pix_fmt','yuv420p','out.mp4');
+    const out=ffmpeg.FS('readFile','out.mp4');
+    ffmpeg.FS('unlink','in');ffmpeg.FS('unlink','out.mp4');
+    if(!out.length)throw Error('no output');
+    busy=false;$('file').disabled=false;
+    setVideo(new Blob([out.slice().buffer],{type:'video/mp4'}));
+  }catch(err){
+    console.warn(err);busy=false;$('file').disabled=false;ffmpeg=null;
+    status.textContent='Could not convert this video. Try a shorter clip, or on iPhone set Camera > Formats > Most Compatible.';
+  }
+}
+$('run').onclick=async()=>{
+  busy=true;data=null;$('run').disabled=$('file').disabled=true;
+  try{await analyze()}catch(err){data=null;status.textContent=err.message||'Something failed. Check your internet connection and retry.'}
+  busy=false;shown=-1;$('run').disabled=$('file').disabled=false;
+};
+$('play').onclick=()=>{if(busy)return;video.playbackRate=+$('speed').value;video.paused?video.play():video.pause()};
+$('speed').onchange=()=>video.playbackRate=+$('speed').value;
+$('scrub').oninput=e=>{if(!busy&&video.duration){video.pause();video.currentTime=e.target.value/1000*video.duration}};
+$('view').onchange=$('hand').onchange=()=>{if(data){shown=-1;report()}};
+document.querySelectorAll('[data-go],[data-set]').forEach(b=>b.onclick=()=>{
+  if(!data||busy)return;
+  if(b.dataset.go){video.pause();video.currentTime=data.t[ev[b.dataset.go]]+.001;$('scrub').value=video.currentTime/video.duration*1000}
+  else{ev[b.dataset.set]=frameAt(video.currentTime);shown=-1;report();if(ev.start<ev.top&&ev.top<ev.impact)stills();status.textContent='Updated.'}
+});
+
+// ---- live camera ----
+let stream=null;
+function stopLive(){
+  if(!stream)return;
+  stream.getTracks().forEach(t=>t.stop());stream=null;video.srcObject=null;
+  overlay.getContext('2d').clearRect(0,0,overlay.width,overlay.height);
+  $('liveinfo').hidden=true;$('live').textContent='Start Live Camera';status.textContent='';
+}
+function liveFrame(){
+  if(!stream)return;
+  requestAnimationFrame(liveFrame);
+  if(!video.videoWidth)return;
+  stamp+=33;
+  const r=landmarker.detectForVideo(video,stamp),p=r.landmarks[0];
+  overlay.width=video.clientWidth;overlay.height=video.clientHeight;
+  const R=$('hand').value==='R',ids=R?[11,13,15,23,25]:[12,14,16,24,26],info=$('liveinfo');
+  if(!p||ids.some(i=>p[i].visibility<.5)){info.className='card';info.textContent='Step back until your shoulders, arms, hips and knees are all in view.';if(!p)return}
+  const c=overlay.getContext('2d'),s=Math.min(overlay.width/video.videoWidth,overlay.height/video.videoHeight);
+  const w=video.videoWidth*s,h=video.videoHeight*s,ox=(overlay.width-w)/2,oy=(overlay.height-h)/2;
+  c.strokeStyle='#4fc3f7';c.lineWidth=3;
+  for(const [a,b] of BONES){c.beginPath();c.moveTo(ox+p[a].x*w,oy+p[a].y*h);c.lineTo(ox+p[b].x*w,oy+p[b].y*h);c.stroke()}
+  if(ids.some(i=>p[i].visibility<.5))return;
+  const [sh,el,wr,hip,kn]=ids.map(i=>r.worldLandmarks[0][i]);
+  const arm=Math.round(jointAngle(sh,el,wr)),hinge=Math.round(jointAngle(sh,hip,kn));
+  const cue=arm<155?'Lead arm is bending. Keep it straighter through the takeaway.':hinge>165?'Standing too upright. Hinge a bit more from your hips at address.':'Good posture and lead arm extension!';
+  info.className='card '+(arm<155||hinge>165?'warn':'ok');
+  info.innerHTML=`Lead arm angle<b>${arm}°</b>Hip hinge angle<b>${hinge}°</b>${cue}`;
+}
+$('live').onclick=async()=>{
+  if(stream){stopLive();return}
+  if(busy)return;
+  $('live').disabled=true;
+  try{
+    await loadModel();
+    const cam=await navigator.mediaDevices.getUserMedia({video:{width:{ideal:1280},height:{ideal:720},facingMode:'environment'}});
+    source=null;data=ev=null;$('run').disabled=true;$('file').value='';$('events').hidden=true;
+    $('score').innerHTML=$('phases').innerHTML=$('cards').innerHTML='';
+    URL.revokeObjectURL(video.src);video.removeAttribute('src');
+    stream=cam;video.srcObject=cam;await video.play();
+    $('liveinfo').hidden=false;$('live').textContent='Stop Camera';status.textContent='Live. Stand in frame, down-the-line.';
+    liveFrame();
+  }catch(err){
+    console.warn(err);stopLive();
+    status.textContent='Could not start the camera. Allow camera access and open the site from its https link.';
+  }
+  $('live').disabled=false;
+};
+</script>
+</body>
+</html>
